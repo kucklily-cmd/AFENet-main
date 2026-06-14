@@ -46,15 +46,12 @@ loss = JointLoss(SoftCrossEntropyLoss(smooth_factor=0.05, ignore_index=ignore_in
                  DiceLoss(smooth=0.05, ignore_index=ignore_index), 1.0, 1.0)
 use_aux_loss = False
 
-train_dataset = PotsdamDataset(data_root='data/potsdam/train', mode='train',
+train_dataset = PotsdamDataset(data_root='data/potsdam/trainval', mode='train',
                                mosaic_ratio=0.25, transform=train_aug)
 
-val_dataset = PotsdamDataset(data_root='data/potsdam/val',transform=val_aug)
-try:
-    test_dataset = PotsdamDataset(data_root='data/potsdam/test',
-                                  transform=val_aug)
-except (AssertionError, FileNotFoundError):
-    test_dataset = None
+val_dataset = PotsdamDataset(data_root='data/potsdam/test', transform=val_aug)
+test_dataset = PotsdamDataset(data_root='data/potsdam/test',
+                              transform=val_aug)
 
 train_loader = DataLoader(dataset=train_dataset,
                           batch_size=train_batch_size,
