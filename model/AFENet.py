@@ -10,14 +10,11 @@ from einops import rearrange
 
 try:
     from .AFSIM import AFSIModule
-    from .Attention import CrossAttention
 except ImportError:
     try:
         from afeseg.models.AFSIM import AFSIModule
-        from afeseg.models.Attention import CrossAttention
     except ImportError:
         from AFENet.model.AFSIM import AFSIModule
-        from AFENet.model.Attention import CrossAttention
 from safetensors.torch import load_file
 
 
@@ -346,213 +343,6 @@ class HyperGraphConvBranch(nn.Module):
         return incidence
 
 
-class GroupedRGATLayer(nn.Module):
-    """
-    Relation-grouped graph attention over four modal node types:
-    0 freq-high, 1 freq-low, 2 spatial-high, 3 spatial-low.
-    Each relation group owns independent attention parameters.
-    """
-    def __init__(self, dim, num_heads=4, k=8, dropout=0.0, bias=False):
-        super(GroupedRGATLayer, self).__init__()
-        assert dim % num_heads == 0, 'dim must be divisible by num_heads'
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
-        self.scale = self.head_dim ** -0.5
-        self.k = k
-        self.groups = [
-            [(0, 0), (1, 1), (2, 2), (3, 3)],  # self-loop
-            [(0, 1), (1, 0), (2, 3), (3, 2)],  # intra-domain
-            [(0, 2), (2, 0), (1, 3), (3, 1)],  # aligned cross-domain
-            [(0, 3), (3, 0), (1, 2), (2, 1)],  # complementary cross-domain
-        ]
-        num_groups = len(self.groups)
-        self.q_proj = nn.ModuleList([nn.Linear(dim, dim, bias=bias) for _ in range(num_groups)])
-        self.k_proj = nn.ModuleList([nn.Linear(dim, dim, bias=bias) for _ in range(num_groups)])
-        self.v_proj = nn.ModuleList([nn.Linear(dim, dim, bias=bias) for _ in range(num_groups)])
-        self.out_proj = nn.ModuleList([nn.Linear(dim, dim, bias=bias) for _ in range(num_groups)])
-        self.relation_bias = nn.Parameter(torch.zeros(num_groups, num_heads, 1))
-        self.group_logits = nn.Parameter(torch.zeros(num_groups))
-        self.norm = nn.LayerNorm(dim)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, tokens, knn_tokens):
-        b, num_modalities, n, c = tokens.shape
-        assert num_modalities == 4, 'GroupedRGATLayer expects four modal node types'
-        out = tokens.new_zeros(tokens.shape)
-        counts = tokens.new_zeros(num_modalities)
-        group_weights = F.softmax(self.group_logits, dim=0) * len(self.groups)
-
-        for group_idx, pairs in enumerate(self.groups):
-            q_all = self.q_proj[group_idx](tokens).view(b, num_modalities, n, self.num_heads, self.head_dim)
-            k_all = self.k_proj[group_idx](tokens).view(b, num_modalities, n, self.num_heads, self.head_dim)
-            v_all = self.v_proj[group_idx](tokens).view(b, num_modalities, n, self.num_heads, self.head_dim)
-
-            for dst_type, src_type in pairs:
-                neighbor_index = self.build_knn_index(knn_tokens[:, dst_type], knn_tokens[:, src_type])
-                q_i = q_all[:, dst_type].unsqueeze(2)
-                k_j = self.gather_neighbors(k_all[:, src_type], neighbor_index)
-                v_j = self.gather_neighbors(v_all[:, src_type], neighbor_index)
-                score = (q_i * k_j).sum(dim=-1) * self.scale
-                score = score + self.relation_bias[group_idx].view(1, 1, 1, self.num_heads)
-                alpha = score.softmax(dim=2).unsqueeze(-1)
-                message = (alpha * v_j).sum(dim=2).reshape(b, n, c)
-                out[:, dst_type] = out[:, dst_type] + group_weights[group_idx] * self.out_proj[group_idx](message)
-                counts[dst_type] += 1
-
-        out = out / counts.view(1, num_modalities, 1, 1).clamp_min(1.0)
-        return self.norm(tokens + self.dropout(out))
-
-    def build_knn_index(self, dst_tokens, src_tokens):
-        with torch.no_grad():
-            dst_tokens = F.normalize(dst_tokens.detach(), dim=-1)
-            src_tokens = F.normalize(src_tokens.detach(), dim=-1)
-            b, n, _ = dst_tokens.shape
-            k = min(self.k, n)
-            affinity = dst_tokens.matmul(src_tokens.transpose(1, 2))
-            knn_index = affinity.topk(k=k, dim=-1, largest=True).indices
-            diagonal = torch.arange(n, device=dst_tokens.device).view(1, n, 1).expand(b, -1, -1)
-            return torch.cat([diagonal, knn_index], dim=-1)
-
-    @staticmethod
-    def gather_neighbors(x, neighbor_index):
-        b = x.shape[0]
-        batch_index = torch.arange(b, device=x.device).view(b, 1, 1)
-        return x[batch_index, neighbor_index]
-
-
-class GraphTransformerMixer(nn.Module):
-    """
-    Homogeneous graph-transformer mixer after grouped RGAT. It mirrors ConxGNN's
-    idea of converting hetero nodes to one homogeneous graph before TransformerConv,
-    but keeps the implementation dependency-free and batched.
-    """
-    def __init__(self, dim, num_heads=4, k=12, dropout=0.0, bias=False):
-        super(GraphTransformerMixer, self).__init__()
-        assert dim % num_heads == 0, 'dim must be divisible by num_heads'
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
-        self.scale = self.head_dim ** -0.5
-        self.k = k
-        self.q = nn.Linear(dim, dim, bias=bias)
-        self.k_proj = nn.Linear(dim, dim, bias=bias)
-        self.v = nn.Linear(dim, dim, bias=bias)
-        self.out_proj = nn.Linear(dim, dim, bias=bias)
-        self.norm1 = nn.LayerNorm(dim)
-        self.norm2 = nn.LayerNorm(dim)
-        self.ffn = nn.Sequential(
-            nn.Linear(dim, dim * 2, bias=bias),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(dim * 2, dim, bias=bias),
-        )
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, tokens, knn_tokens):
-        b, m, n, c = tokens.shape
-        x = tokens.reshape(b, m * n, c)
-        knn_x = knn_tokens.reshape(b, m * n, c)
-        neighbor_index = self.build_knn_index(knn_x)
-
-        x_norm = self.norm1(x)
-        q = self.q(x_norm).view(b, m * n, self.num_heads, self.head_dim).unsqueeze(2)
-        k = self.k_proj(x_norm).view(b, m * n, self.num_heads, self.head_dim)
-        v = self.v(x_norm).view(b, m * n, self.num_heads, self.head_dim)
-        k_j = GroupedRGATLayer.gather_neighbors(k, neighbor_index)
-        v_j = GroupedRGATLayer.gather_neighbors(v, neighbor_index)
-
-        score = (q * k_j).sum(dim=-1) * self.scale
-        alpha = score.softmax(dim=2).unsqueeze(-1)
-        message = (alpha * v_j).sum(dim=2).reshape(b, m * n, c)
-        x = x + self.dropout(self.out_proj(message))
-        x = x + self.dropout(self.ffn(self.norm2(x)))
-        return x.reshape(b, m, n, c)
-
-    def build_knn_index(self, tokens):
-        with torch.no_grad():
-            tokens = F.normalize(tokens.detach(), dim=-1)
-            b, num_nodes, _ = tokens.shape
-            k = min(self.k, num_nodes)
-            affinity = tokens.matmul(tokens.transpose(1, 2))
-            knn_index = affinity.topk(k=k, dim=-1, largest=True).indices
-            diagonal = torch.arange(num_nodes, device=tokens.device).view(1, num_nodes, 1).expand(b, -1, -1)
-            return torch.cat([diagonal, knn_index], dim=-1)
-
-
-class HeteroGraphFusion(nn.Module):
-    """
-    High-order semantic branch for AFEB. It pools four frequency/spatial modal
-    maps into graph nodes, performs grouped RGAT and homogeneous graph-transformer
-    mixing, then restores a residual feature map.
-    """
-    def __init__(self, dim, num_heads=4, pool_size=16, rgat_k=8, transformer_k=12,
-                 dropout=0.0, bias=False):
-        super(HeteroGraphFusion, self).__init__()
-        self.dim = dim
-        self.pool_size = pool_size
-        self.input_proj = nn.Linear(dim, dim, bias=bias)
-        self.type_embed = nn.Parameter(torch.zeros(4, 1, dim))
-        self.pos_embed = nn.Parameter(torch.zeros(1, 1, pool_size * pool_size, dim))
-        self.rgat = GroupedRGATLayer(dim, num_heads=num_heads, k=rgat_k, dropout=dropout, bias=bias)
-        self.graph_transformer = GraphTransformerMixer(dim, num_heads=num_heads, k=transformer_k,
-                                                       dropout=dropout, bias=bias)
-        self.channel_high = CrossAttention(dim, num_head=num_heads, bias=bias)
-        self.channel_low = CrossAttention(dim, num_head=num_heads, bias=bias)
-        self.context_proj = Conv(dim * 4, dim * 2, kernel_size=1)
-        self.sff = SFFModule(dim * 2)
-        self.out_proj = nn.Sequential(
-            ConvBNReLU(dim * 2, dim * 2, kernel_size=3, stride=1),
-            Conv(dim * 2, dim * 2, kernel_size=1)
-        )
-        self.reset_parameters()
-
-    def reset_parameters(self):
-        nn.init.trunc_normal_(self.type_embed, std=0.02)
-        nn.init.trunc_normal_(self.pos_embed, std=0.02)
-
-    def forward(self, f_high, f_low, s_high, s_low):
-        b, c, h, w = f_high.shape
-        graph_h = min(h, self.pool_size)
-        graph_w = min(w, self.pool_size)
-        features = [f_high, f_low, s_high, s_low]
-        pooled = [
-            F.adaptive_avg_pool2d(feat, output_size=(graph_h, graph_w))
-            if graph_h != h or graph_w != w else feat
-            for feat in features
-        ]
-
-        tokens = torch.stack(
-            [feat.flatten(2).transpose(1, 2).contiguous() for feat in pooled],
-            dim=1
-        )
-        knn_tokens = self.input_proj(tokens)
-        tokens = knn_tokens + self.type_embed.unsqueeze(0) + self.get_pos_embed(graph_h, graph_w, tokens.device)
-
-        tokens = self.rgat(tokens, knn_tokens)
-        tokens = self.graph_transformer(tokens, knn_tokens)
-
-        maps = tokens.transpose(2, 3).contiguous().view(b, 4, c, graph_h, graph_w)
-        f_high_g, f_low_g, s_high_g, s_low_g = maps[:, 0], maps[:, 1], maps[:, 2], maps[:, 3]
-
-        high_feature = self.channel_high(f_high_g, s_high_g)
-        low_feature = self.channel_low(f_low_g, s_low_g)
-        graph_context = self.context_proj(torch.cat([f_high_g, f_low_g, s_high_g, s_low_g], dim=1))
-        out = self.sff(high_feature, low_feature, graph_context)
-        out = self.out_proj(out)
-
-        if graph_h != h or graph_w != w:
-            out = F.interpolate(out, size=(h, w), mode='bilinear', align_corners=False)
-        return out
-
-    def get_pos_embed(self, graph_h, graph_w, device):
-        if graph_h == self.pool_size and graph_w == self.pool_size:
-            return self.pos_embed.to(device)
-        pos = self.pos_embed.transpose(2, 3).contiguous().view(1, 1, self.dim, self.pool_size, self.pool_size)
-        pos = pos.view(1, self.dim, self.pool_size, self.pool_size)
-        pos = F.interpolate(pos, size=(graph_h, graph_w), mode='bilinear', align_corners=False)
-        pos = pos.flatten(2).transpose(1, 2).contiguous().unsqueeze(1)
-        return pos.to(device)
-
-
 ## Adaptive Frequency Enhancement Block (AFEB)
 class AFEBlock(nn.Module):
     """
@@ -560,8 +350,7 @@ class AFEBlock(nn.Module):
     with Spatial Conv Module (SCM) and Selective Feature Fusion Module (SFFModule) to enhance
     feature representation by combining high and low frequency features.
     """
-    def __init__(self, dim, num_heads, bias, in_dim=3, use_hgb=False, hgb_k=30, hgb_pool_size=32,
-                 use_hgf=True, graph_pool_size=16, graph_rgat_k=8, graph_transformer_k=12):
+    def __init__(self, dim, num_heads, bias, in_dim=3, use_hgb=False, hgb_k=30, hgb_pool_size=32):
         super(AFEBlock, self).__init__()
         self.AFSIM = AFSIModule(dim, num_heads, bias, in_dim)
         self.SCM = SCModule(dim)
@@ -571,17 +360,6 @@ class AFEBlock(nn.Module):
             self.hgb = HyperGraphConvBranch(dim, k=hgb_k, pool_size=hgb_pool_size, bias=bias)
             self.hgb_proj = nn.Conv2d(dim, dim, 1, bias=bias)
             self.hgb_scale = nn.Parameter(torch.tensor(0.1))
-        self.use_hgf = use_hgf
-        if self.use_hgf:
-            self.graph_fusion = HeteroGraphFusion(dim // 2, num_heads=num_heads, pool_size=graph_pool_size,
-                                                  rgat_k=graph_rgat_k,
-                                                  transformer_k=graph_transformer_k, bias=bias)
-            self.graph_scale = nn.Parameter(torch.tensor(0.1))
-            self.graph_gate = nn.Sequential(
-                nn.Conv2d(dim * 2, dim, 1, bias=True),
-                nn.Sigmoid()
-            )
-            nn.init.constant_(self.graph_gate[0].bias, -2.0)
         self.proj_1 = nn.Conv2d(dim, dim, 1)
         self.proj_2 = nn.Conv2d(dim, dim, 1)
         self.activation = nn.GELU()
@@ -599,15 +377,11 @@ class AFEBlock(nn.Module):
         out = self.fusion(high_feature, low_feature, x)
 
         afe_branch = self.proj_2(out)
-        graph_branch = self.graph_fusion(high_feature, low_feature, s_high, s_low) if self.use_hgf else None
         if self.use_hgb:
             hgb_branch = self.hgb_proj(self.hgb(x))
             result = shortcut + afe_branch + self.hgb_scale * hgb_branch
         else:
             result = shortcut + afe_branch
-        if graph_branch is not None:
-            graph_gate = self.graph_gate(torch.cat([shortcut, graph_branch], dim=1))
-            result = result + self.graph_scale * graph_gate * graph_branch
 
         return result
 
@@ -812,27 +586,17 @@ class Decoder(nn.Module):
                  use_skip_gat=True,
                  skip_gat_k=12,
                  skip_gat_pool_size=64,
-                 use_hgf=True,
-                 graph_pool_size=16,
-                 graph_rgat_k=8,
-                 graph_transformer_k=12,
                  ):
         super(Decoder, self).__init__()
         self.decoder = decoder
         self.use_skip_gat = use_skip_gat
         if self.decoder:
             self.AFEB1 = AFEBlock(decode_channels * 2 ** 3, num_heads=heads[2], bias=bias,
-                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
-                                  use_hgf=use_hgf, graph_pool_size=graph_pool_size,
-                                  graph_rgat_k=graph_rgat_k, graph_transformer_k=graph_transformer_k)
+                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
             self.AFEB2 = AFEBlock(decode_channels * 2 ** 2, num_heads=heads[2], bias=bias,
-                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
-                                  use_hgf=use_hgf, graph_pool_size=graph_pool_size,
-                                  graph_rgat_k=graph_rgat_k, graph_transformer_k=graph_transformer_k)
+                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
             self.AFEB3 = AFEBlock(decode_channels * 2 ** 1, num_heads=heads[2], bias=bias,
-                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
-                                  use_hgf=use_hgf, graph_pool_size=graph_pool_size,
-                                  graph_rgat_k=graph_rgat_k, graph_transformer_k=graph_transformer_k)
+                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
 
         self.up4 = nn.Conv2d(decode_channels * 2 ** 3, decode_channels * 2 ** 2, 1)
         self.up3 = nn.Conv2d(decode_channels * 2 ** 2, decode_channels * 2 ** 1, 1)
@@ -935,10 +699,6 @@ class AFENet(nn.Module):
                  use_skip_gat=True,
                  skip_gat_k=12,
                  skip_gat_pool_size=64,
-                 use_hgf=True,
-                 graph_pool_size=16,
-                 graph_rgat_k=8,
-                 graph_transformer_k=12,
                  ):
         super().__init__()
 
@@ -953,9 +713,7 @@ class AFENet(nn.Module):
         self.decoder = Decoder(encoder_channels, decode_channels, dropout, num_classes=num_classes,
                                use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
                                use_skip_gat=use_skip_gat, skip_gat_k=skip_gat_k,
-                               skip_gat_pool_size=skip_gat_pool_size,
-                               use_hgf=use_hgf, graph_pool_size=graph_pool_size,
-                               graph_rgat_k=graph_rgat_k, graph_transformer_k=graph_transformer_k)
+                               skip_gat_pool_size=skip_gat_pool_size)
 
     def forward(self, x):
         h, w = x.size()[-2:]

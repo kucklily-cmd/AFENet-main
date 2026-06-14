@@ -37,14 +37,8 @@ hgb_k = 30
 hgb_pool_size = 32
 skip_gat_k = 12
 skip_gat_pool_size = 64
-use_hgf = True
-graph_pool_size = 24
-graph_rgat_k = 16
-graph_transformer_k = 16
 net = AFENet(num_classes=num_classes, use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
-             skip_gat_k=skip_gat_k, skip_gat_pool_size=skip_gat_pool_size,
-             use_hgf=use_hgf, graph_pool_size=graph_pool_size, graph_rgat_k=graph_rgat_k,
-             graph_transformer_k=graph_transformer_k)
+             skip_gat_k=skip_gat_k, skip_gat_pool_size=skip_gat_pool_size)
 
 # define the loss
 loss = JointLoss(SoftCrossEntropyLoss(smooth_factor=0.05, ignore_index=ignore_index),
