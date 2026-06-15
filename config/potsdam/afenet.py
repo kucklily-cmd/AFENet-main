@@ -36,10 +36,7 @@ resume_ckpt_path = None  # whether continue training with the checkpoint, defaul
 use_hgb = False
 hgb_k = 30
 hgb_pool_size = 32
-skip_gat_k = 12
-skip_gat_pool_size = 64
-net = AFENet(num_classes=num_classes, use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
-             skip_gat_k=skip_gat_k, skip_gat_pool_size=skip_gat_pool_size)
+net = AFENet(num_classes=num_classes, use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
 
 # define the loss
 loss = JointLoss(SoftCrossEntropyLoss(smooth_factor=0.05, ignore_index=ignore_index),

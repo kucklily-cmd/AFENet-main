@@ -448,121 +448,6 @@ class Upsample(nn.Module):
         return self.body(x)
 
 
-class GATv2Conv(nn.Module):
-    """
-    Local batched GATv2 layer following the original GATv2 attention form:
-    a^T LeakyReLU(Theta_l x_i + Theta_r x_j), then softmax over each node's neighbors.
-    """
-    def __init__(self, dim, num_heads=4, bias=False, negative_slope=0.2):
-        super(GATv2Conv, self).__init__()
-        assert dim % num_heads == 0, 'dim must be divisible by num_heads'
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
-        self.lin_l = nn.Linear(dim, dim, bias=bias)
-        self.lin_r = nn.Linear(dim, dim, bias=bias)
-        self.att = nn.Parameter(torch.empty(1, num_heads, self.head_dim))
-        self.out_proj = nn.Linear(dim, dim, bias=bias)
-        self.negative_slope = negative_slope
-        self.reset_parameters()
-
-    def reset_parameters(self):
-        nn.init.xavier_uniform_(self.lin_l.weight)
-        nn.init.xavier_uniform_(self.lin_r.weight)
-        nn.init.xavier_uniform_(self.out_proj.weight)
-        nn.init.xavier_uniform_(self.att)
-        if self.lin_l.bias is not None:
-            nn.init.constant_(self.lin_l.bias, 0)
-            nn.init.constant_(self.lin_r.bias, 0)
-            nn.init.constant_(self.out_proj.bias, 0)
-
-    def forward(self, x, neighbor_index):
-        b, n, _ = x.shape
-        x_l = self.lin_l(x).view(b, n, self.num_heads, self.head_dim)
-        x_r = self.lin_r(x).view(b, n, self.num_heads, self.head_dim)
-
-        batch_index = torch.arange(b, device=x.device).view(b, 1, 1)
-        x_j = x_r[batch_index, neighbor_index]
-        x_i = x_l.unsqueeze(2)
-        score_feature = F.leaky_relu(x_i + x_j, negative_slope=self.negative_slope)
-        score = (score_feature * self.att).sum(dim=-1)
-        alpha = score.softmax(dim=2).unsqueeze(-1)
-        out = (alpha * x_j).sum(dim=2)
-        out = out.reshape(b, n, self.num_heads * self.head_dim)
-        return self.out_proj(out)
-
-
-class HomogeneousGATv2SkipFusion(nn.Module):
-    """
-    Fuse encoder and decoder skip features by building one homogeneous kNN graph
-    over concatenated decoder and encoder spatial tokens.
-    """
-    def __init__(self, dim, num_heads=4, k=12, pool_size=64, knn_chunk_size=256, bias=False):
-        super(HomogeneousGATv2SkipFusion, self).__init__()
-        self.k = k
-        self.pool_size = pool_size
-        self.knn_chunk_size = knn_chunk_size
-        self.source_embedding = nn.Parameter(torch.zeros(2, 1, dim))
-        self.node_norm = nn.LayerNorm(dim)
-        self.gat = GATv2Conv(dim, num_heads=num_heads, bias=bias)
-        self.merge_norm = nn.LayerNorm(dim)
-        self.merge_proj = nn.Linear(dim, dim, bias=bias)
-        self.shortcut_proj = nn.Conv2d(dim, dim, 1, bias=bias)
-        self.branch_proj = nn.Conv2d(dim, dim, 1, bias=bias)
-        self.gate = nn.Sequential(
-            nn.Conv2d(dim * 2, dim, 1, bias=True),
-            nn.Sigmoid()
-        )
-        nn.init.constant_(self.gate[0].bias, -2.0)
-
-    def forward(self, x, y):
-        assert x.shape == y.shape, 'Skip fusion expects encoder and decoder features with the same shape'
-        b, c, h, w = x.shape
-        graph_h = min(h, self.pool_size)
-        graph_w = min(w, self.pool_size)
-
-        graph_x = x
-        graph_y = y
-        if graph_h != h or graph_w != w:
-            graph_x = F.adaptive_avg_pool2d(x, output_size=(graph_h, graph_w))
-            graph_y = F.adaptive_avg_pool2d(y, output_size=(graph_h, graph_w))
-
-        x_tokens = graph_x.flatten(2).transpose(1, 2).contiguous()
-        y_tokens = graph_y.flatten(2).transpose(1, 2).contiguous()
-        num_spatial_nodes = x_tokens.shape[1]
-        x_tokens = x_tokens + self.source_embedding[0].unsqueeze(0)
-        y_tokens = y_tokens + self.source_embedding[1].unsqueeze(0)
-        tokens = torch.cat([x_tokens, y_tokens], dim=1)
-        tokens = self.node_norm(tokens)
-
-        neighbor_index = self.build_knn_index(tokens)
-        tokens = self.gat(tokens, neighbor_index)
-        tokens = self.merge_proj(self.merge_norm(tokens))
-
-        x_out, y_out = tokens.split(num_spatial_nodes, dim=1)
-        graph_out = x_out + y_out
-        graph_out = graph_out.transpose(1, 2).contiguous().view(b, c, graph_h, graph_w)
-
-        if graph_h != h or graph_w != w:
-            graph_out = F.interpolate(graph_out, size=(h, w), mode='bilinear', align_corners=False)
-
-        shortcut = self.shortcut_proj((x + y) * 0.5)
-        graph_out = self.branch_proj(graph_out)
-        gate = self.gate(torch.cat([shortcut, graph_out], dim=1))
-        return shortcut + gate * graph_out
-
-    def build_knn_index(self, tokens):
-        with torch.no_grad():
-            tokens = F.normalize(tokens.detach(), dim=-1)
-            b, num_nodes, _ = tokens.shape
-            k = min(self.k, num_nodes)
-            knn_chunks = []
-            for start in range(0, num_nodes, self.knn_chunk_size):
-                end = min(start + self.knn_chunk_size, num_nodes)
-                affinity = tokens[:, start:end, :].matmul(tokens.transpose(1, 2))
-                knn_chunks.append(affinity.topk(k=k, dim=-1, largest=True).indices)
-            return torch.cat(knn_chunks, dim=1)
-
-
 class Decoder(nn.Module):
     """
     Decoder module that reconstructs the feature maps from the encoded features.
@@ -583,13 +468,9 @@ class Decoder(nn.Module):
                  use_hgb=False,
                  hgb_k=30,
                  hgb_pool_size=32,
-                 use_skip_gat=True,
-                 skip_gat_k=12,
-                 skip_gat_pool_size=64,
                  ):
         super(Decoder, self).__init__()
         self.decoder = decoder
-        self.use_skip_gat = use_skip_gat
         if self.decoder:
             self.AFEB1 = AFEBlock(decode_channels * 2 ** 3, num_heads=heads[2], bias=bias,
                                   use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
@@ -602,20 +483,12 @@ class Decoder(nn.Module):
         self.up3 = nn.Conv2d(decode_channels * 2 ** 2, decode_channels * 2 ** 1, 1)
         self.up2 = nn.Conv2d(decode_channels * 2 ** 1, decode_channels * 2 ** 0, 1)
 
-        if self.use_skip_gat:
-            self.skip_fusion3 = HomogeneousGATv2SkipFusion(int(decode_channels * 2 ** 2), num_heads=heads[2],
-                                                           k=skip_gat_k, pool_size=skip_gat_pool_size, bias=bias)
-            self.skip_fusion2 = HomogeneousGATv2SkipFusion(int(decode_channels * 2 ** 1), num_heads=heads[1],
-                                                           k=skip_gat_k, pool_size=skip_gat_pool_size, bias=bias)
-            self.skip_fusion1 = HomogeneousGATv2SkipFusion(int(decode_channels * 2 ** 0), num_heads=heads[0],
-                                                           k=skip_gat_k, pool_size=skip_gat_pool_size, bias=bias)
-        else:
-            self.reduce_level3 = nn.Conv2d(int(decode_channels * 2 ** 3), int(decode_channels * 2 ** 2),
-                                           kernel_size=1, bias=bias)
-            self.reduce_level2 = nn.Conv2d(int(decode_channels * 2 ** 2), int(decode_channels * 2 ** 1),
-                                           kernel_size=1, bias=bias)
-            self.reduce_level1 = nn.Conv2d(int(decode_channels * 2 ** 1), int(decode_channels * 2 ** 0),
-                                           kernel_size=1, bias=bias)
+        self.reduce_level3 = nn.Conv2d(int(decode_channels * 2 ** 3), int(decode_channels * 2 ** 2),
+                                       kernel_size=1, bias=bias)
+        self.reduce_level2 = nn.Conv2d(int(decode_channels * 2 ** 2), int(decode_channels * 2 ** 1),
+                                       kernel_size=1, bias=bias)
+        self.reduce_level1 = nn.Conv2d(int(decode_channels * 2 ** 1), int(decode_channels * 2 ** 0),
+                                       kernel_size=1, bias=bias)
 
         self.TB1 = nn.Sequential(*[
             TransformerBlock(dim=int(decode_channels * 2 ** 2), num_heads=heads[2],
@@ -641,33 +514,24 @@ class Decoder(nn.Module):
         inp_dec_level4 = self.AFEB1(x, res4)
         inp_dec_level4 = self.up4(inp_dec_level4)
         inp_dec_level3 = F.interpolate(inp_dec_level4, scale_factor=2, mode='bilinear', align_corners=False)
-        if self.use_skip_gat:
-            inp_dec_level3 = self.skip_fusion3(inp_dec_level3, res3)
-        else:
-            inp_dec_level3 = torch.cat([inp_dec_level3, res3], 1)
-            inp_dec_level3 = self.reduce_level3(inp_dec_level3)
+        inp_dec_level3 = torch.cat([inp_dec_level3, res3], 1)
+        inp_dec_level3 = self.reduce_level3(inp_dec_level3)
         # TB1
         inp_dec_level3 = self.TB1(inp_dec_level3)
         # AFEB2
         out_dec_level3 = self.AFEB2(x, inp_dec_level3)
         out_dec_level3 = self.up3(out_dec_level3)
         inp_dec_level2 = F.interpolate(out_dec_level3, scale_factor=2, mode='bilinear', align_corners=False)
-        if self.use_skip_gat:
-            inp_dec_level2 = self.skip_fusion2(inp_dec_level2, res2)
-        else:
-            inp_dec_level2 = torch.cat([inp_dec_level2, res2], 1)
-            inp_dec_level2 = self.reduce_level2(inp_dec_level2)
+        inp_dec_level2 = torch.cat([inp_dec_level2, res2], 1)
+        inp_dec_level2 = self.reduce_level2(inp_dec_level2)
         # TB2
         inp_dec_level2 = self.TB2(inp_dec_level2)
         # AFEB3
         out_dec_level2 = self.AFEB3(x, inp_dec_level2)
         out_dec_level2 = self.up2(out_dec_level2)
         inp_dec_level1 = F.interpolate(out_dec_level2, scale_factor=2, mode='bilinear', align_corners=False)
-        if self.use_skip_gat:
-            inp_dec_level1 = self.skip_fusion1(inp_dec_level1, res1)
-        else:
-            inp_dec_level1 = torch.cat([inp_dec_level1, res1], 1)
-            inp_dec_level1 = self.reduce_level1(inp_dec_level1)
+        inp_dec_level1 = torch.cat([inp_dec_level1, res1], 1)
+        inp_dec_level1 = self.reduce_level1(inp_dec_level1)
         # TB3
         out = self.TB3(inp_dec_level1)
         # out = self.fre4(x, inp_dec_level1)
@@ -696,9 +560,6 @@ class AFENet(nn.Module):
                  use_hgb=False,
                  hgb_k=30,
                  hgb_pool_size=32,
-                 use_skip_gat=True,
-                 skip_gat_k=12,
-                 skip_gat_pool_size=64,
                  ):
         super().__init__()
 
@@ -711,9 +572,7 @@ class AFENet(nn.Module):
         encoder_channels = self.backbone.feature_info.channels()
 
         self.decoder = Decoder(encoder_channels, decode_channels, dropout, num_classes=num_classes,
-                               use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
-                               use_skip_gat=use_skip_gat, skip_gat_k=skip_gat_k,
-                               skip_gat_pool_size=skip_gat_pool_size)
+                               use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
 
     def forward(self, x):
         h, w = x.size()[-2:]
