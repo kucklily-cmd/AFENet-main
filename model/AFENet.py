@@ -343,6 +343,260 @@ class HyperGraphConvBranch(nn.Module):
         return incidence
 
 
+class FrequencyGuidedGraphAttention(nn.Module):
+    """
+    Frequency-guided region graph attention for AFEB.
+    It uses AFENet's high/low frequency and spatial split as topology cues, so
+    non-local messages prefer semantically similar regions while remaining
+    sensitive to boundary/detail responses.
+    """
+    def __init__(self, dim, num_heads=4, k=12, pool_size=24, spatial_lambda=0.12,
+                 dropout=0.0, bias=False, knn_chunk_size=256):
+        super(FrequencyGuidedGraphAttention, self).__init__()
+        assert dim % num_heads == 0, 'dim must be divisible by num_heads'
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.scale = self.head_dim ** -0.5
+        self.k = k
+        self.pool_size = pool_size
+        self.spatial_lambda = spatial_lambda
+        self.knn_chunk_size = knn_chunk_size
+
+        self.value_proj = ConvBNReLU(dim, dim, kernel_size=1, bias=bias)
+        self.topology_proj = ConvBNReLU(dim * 2, dim, kernel_size=1, bias=bias)
+        self.token_norm = nn.LayerNorm(dim)
+        self.topology_norm = nn.LayerNorm(dim)
+        self.q = nn.Linear(dim, dim, bias=bias)
+        self.k_proj = nn.Linear(dim, dim, bias=bias)
+        self.v = nn.Linear(dim, dim, bias=bias)
+        self.out_proj = nn.Linear(dim, dim, bias=bias)
+        self.ffn_norm = nn.LayerNorm(dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(dim, dim * 2, bias=bias),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim * 2, dim, bias=bias),
+        )
+        self.dropout = nn.Dropout(dropout)
+        self.map_proj = nn.Sequential(
+            ConvBNReLU(dim, dim, kernel_size=3, bias=bias),
+            Conv(dim, dim, kernel_size=1, bias=bias)
+        )
+        self.graph_gate = nn.Sequential(
+            nn.Conv2d(dim * 2, dim, kernel_size=1, bias=True),
+            nn.Sigmoid()
+        )
+        self.detail_gate = nn.Sequential(
+            nn.Conv2d(dim, dim, kernel_size=1, bias=True),
+            nn.Sigmoid()
+        )
+        nn.init.constant_(self.graph_gate[0].bias, -2.0)
+        nn.init.constant_(self.detail_gate[0].weight, 0)
+        nn.init.constant_(self.detail_gate[0].bias, 0)
+
+    def forward(self, x, freq_high, freq_low, spatial_high, spatial_low):
+        b, c, h, w = x.shape
+        detail = torch.cat([
+            torch.abs(freq_high - freq_low),
+            torch.abs(spatial_high - spatial_low)
+        ], dim=1)
+        value_map = self.value_proj(x)
+        topology_map = self.topology_proj(torch.cat([x, detail], dim=1))
+
+        graph_h = min(h, self.pool_size)
+        graph_w = min(w, self.pool_size)
+        if graph_h != h or graph_w != w:
+            value_map = F.adaptive_avg_pool2d(value_map, output_size=(graph_h, graph_w))
+            topology_map = F.adaptive_avg_pool2d(topology_map, output_size=(graph_h, graph_w))
+
+        tokens = value_map.flatten(2).transpose(1, 2).contiguous()
+        topology_tokens = topology_map.flatten(2).transpose(1, 2).contiguous()
+        coord = self.build_coord(graph_h, graph_w, x.device, x.dtype)
+        neighbor_index = self.build_knn_index(topology_tokens, coord)
+
+        graph_tokens = self.graph_attention(tokens, topology_tokens, neighbor_index) - tokens
+        graph_map = graph_tokens.transpose(1, 2).contiguous().view(b, c, graph_h, graph_w)
+        if graph_h != h or graph_w != w:
+            graph_map = F.interpolate(graph_map, size=(h, w), mode='bilinear', align_corners=False)
+        graph_map = self.map_proj(graph_map)
+        gate = self.graph_gate(torch.cat([x, graph_map], dim=1)) * self.detail_gate(detail)
+        return gate * graph_map
+
+    def graph_attention(self, tokens, topology_tokens, neighbor_index):
+        b, n, c = tokens.shape
+        token_norm = self.token_norm(tokens)
+        topology_norm = self.topology_norm(topology_tokens)
+        q = self.q(token_norm).view(b, n, self.num_heads, self.head_dim).unsqueeze(2)
+        k = self.k_proj(topology_norm).view(b, n, self.num_heads, self.head_dim)
+        v = self.v(token_norm).view(b, n, self.num_heads, self.head_dim)
+        q = F.normalize(q, dim=-1)
+        k = F.normalize(k, dim=-1)
+
+        k_j = self.gather_neighbors(k, neighbor_index)
+        v_j = self.gather_neighbors(v, neighbor_index)
+        score = (q * k_j).sum(dim=-1) * self.scale
+        alpha = score.softmax(dim=2).unsqueeze(-1)
+        message = (alpha * v_j).sum(dim=2).reshape(b, n, c)
+        tokens = tokens + self.dropout(self.out_proj(message))
+        tokens = tokens + self.dropout(self.ffn(self.ffn_norm(tokens)))
+        return tokens
+
+    def build_knn_index(self, tokens, coord):
+        with torch.no_grad():
+            tokens = F.normalize(tokens.detach().float(), dim=-1)
+            coord = coord.to(device=tokens.device, dtype=torch.float32)
+            b, num_nodes, _ = tokens.shape
+            k = min(self.k, max(num_nodes - 1, 1))
+            dist = torch.cdist(coord, coord, p=2).pow(2).unsqueeze(0)
+            knn_chunks = []
+            for start in range(0, num_nodes, self.knn_chunk_size):
+                end = min(start + self.knn_chunk_size, num_nodes)
+                affinity = tokens[:, start:end, :].matmul(tokens.transpose(1, 2))
+                affinity = affinity - self.spatial_lambda * dist[:, start:end, :]
+                if num_nodes > 1:
+                    row_index = torch.arange(start, end, device=tokens.device).view(1, -1, 1)
+                    col_index = torch.arange(num_nodes, device=tokens.device).view(1, 1, -1)
+                    affinity = affinity.masked_fill(row_index == col_index, torch.finfo(affinity.dtype).min)
+                knn_chunks.append(affinity.topk(k=k, dim=-1, largest=True).indices)
+            knn_index = torch.cat(knn_chunks, dim=1)
+            diagonal = torch.arange(num_nodes, device=tokens.device).view(1, num_nodes, 1).expand(b, -1, -1)
+            return torch.cat([diagonal, knn_index], dim=-1)
+
+    @staticmethod
+    def gather_neighbors(x, neighbor_index):
+        b = x.shape[0]
+        batch_index = torch.arange(b, device=x.device).view(b, 1, 1)
+        return x[batch_index, neighbor_index]
+
+    @staticmethod
+    def build_coord(graph_h, graph_w, device, dtype):
+        y = torch.linspace(-1.0, 1.0, graph_h, device=device, dtype=dtype)
+        x = torch.linspace(-1.0, 1.0, graph_w, device=device, dtype=dtype)
+        try:
+            yy, xx = torch.meshgrid(y, x, indexing='ij')
+        except TypeError:
+            yy, xx = torch.meshgrid(y, x)
+        return torch.stack([yy, xx], dim=-1).view(graph_h * graph_w, 2)
+
+
+class BoundaryAwareGraphConv2d(nn.Module):
+    """
+    Pooled dynamic graph convolution for decoder skip fusion.
+    The topology can be biased by decoder/encoder mismatch, which is useful for
+    remote-sensing boundaries, thin roads, cars, and roof edges.
+    """
+    def __init__(self, dim, k=12, pool_size=32, hidden_ratio=2, spatial_lambda=0.10,
+                 knn_chunk_size=256, bias=False):
+        super(BoundaryAwareGraphConv2d, self).__init__()
+        self.k = k
+        self.pool_size = pool_size
+        self.spatial_lambda = spatial_lambda
+        self.knn_chunk_size = knn_chunk_size
+        hidden_dim = dim * hidden_ratio
+        self.pre = ConvBNReLU(dim, hidden_dim, kernel_size=1, bias=bias)
+        self.detail_proj = ConvBNReLU(dim, hidden_dim, kernel_size=1, bias=bias)
+        self.graph_proj = ConvBNReLU(hidden_dim * 2, hidden_dim, kernel_size=1, bias=bias)
+        self.post = ConvBNReLU(hidden_dim, dim, kernel_size=1, bias=bias)
+        self.shortcut = Conv(dim, dim, kernel_size=1, bias=bias)
+
+    def forward(self, x, detail=None):
+        shortcut = self.shortcut(x)
+        b, _, h, w = x.shape
+        graph_h = min(h, self.pool_size)
+        graph_w = min(w, self.pool_size)
+        graph_x = F.adaptive_avg_pool2d(x, output_size=(graph_h, graph_w)) if (graph_h != h or graph_w != w) else x
+        graph_x = self.pre(graph_x)
+
+        topology_x = graph_x
+        if detail is not None:
+            detail_x = F.adaptive_avg_pool2d(detail, output_size=(graph_h, graph_w)) \
+                if (graph_h != h or graph_w != w) else detail
+            topology_x = topology_x + self.detail_proj(detail_x)
+
+        tokens = graph_x.flatten(2).transpose(1, 2).contiguous()
+        topology_tokens = topology_x.flatten(2).transpose(1, 2).contiguous()
+        coord = FrequencyGuidedGraphAttention.build_coord(graph_h, graph_w, x.device, x.dtype)
+        neighbor_index = self.build_knn_index(topology_tokens, coord)
+        neighbor_tokens = FrequencyGuidedGraphAttention.gather_neighbors(tokens, neighbor_index)
+        center_tokens = tokens.unsqueeze(2)
+        rel_tokens = (neighbor_tokens - center_tokens).max(dim=2).values
+
+        graph_tokens = torch.cat([tokens, rel_tokens], dim=-1)
+        graph_map = graph_tokens.transpose(1, 2).contiguous().view(b, -1, graph_h, graph_w)
+        graph_map = self.graph_proj(graph_map)
+        graph_map = self.post(graph_map)
+        if graph_h != h or graph_w != w:
+            graph_map = F.interpolate(graph_map, size=(h, w), mode='bilinear', align_corners=False)
+        return shortcut + graph_map
+
+    def build_knn_index(self, tokens, coord):
+        with torch.no_grad():
+            tokens = F.normalize(tokens.detach().float(), dim=-1)
+            coord = coord.to(device=tokens.device, dtype=torch.float32)
+            b, num_nodes, _ = tokens.shape
+            k = min(self.k, max(num_nodes - 1, 1))
+            dist = torch.cdist(coord, coord, p=2).pow(2).unsqueeze(0)
+            knn_chunks = []
+            for start in range(0, num_nodes, self.knn_chunk_size):
+                end = min(start + self.knn_chunk_size, num_nodes)
+                affinity = tokens[:, start:end, :].matmul(tokens.transpose(1, 2))
+                affinity = affinity - self.spatial_lambda * dist[:, start:end, :]
+                if num_nodes > 1:
+                    row_index = torch.arange(start, end, device=tokens.device).view(1, -1, 1)
+                    col_index = torch.arange(num_nodes, device=tokens.device).view(1, 1, -1)
+                    affinity = affinity.masked_fill(row_index == col_index, torch.finfo(affinity.dtype).min)
+                knn_chunks.append(affinity.topk(k=k, dim=-1, largest=True).indices)
+            knn_index = torch.cat(knn_chunks, dim=1)
+            diagonal = torch.arange(num_nodes, device=tokens.device).view(1, num_nodes, 1).expand(b, -1, -1)
+            return torch.cat([diagonal, knn_index], dim=-1)
+
+
+class SpatialAttentionRefine(nn.Module):
+    def __init__(self, kernel_size=7):
+        super(SpatialAttentionRefine, self).__init__()
+        padding = kernel_size // 2
+        self.conv = nn.Conv2d(2, 1, kernel_size=kernel_size, padding=padding, bias=False)
+
+    def forward(self, x):
+        avg_map = torch.mean(x, dim=1, keepdim=True)
+        max_map, _ = torch.max(x, dim=1, keepdim=True)
+        attn = torch.sigmoid(self.conv(torch.cat([avg_map, max_map], dim=1)))
+        return x * attn
+
+
+class RemoteSensingGraphSkipFusion(nn.Module):
+    """
+    Boundary-aware graph skip fusion. Decoder and encoder features are first
+    aligned, then a detail-guided graph convolution refines the fused map.
+    """
+    def __init__(self, dim, k=12, pool_size=32, bias=False):
+        super(RemoteSensingGraphSkipFusion, self).__init__()
+        self.base_reduce = nn.Conv2d(dim * 2, dim, kernel_size=1, bias=bias)
+        self.detail_proj = ConvBNReLU(dim, dim, kernel_size=3, bias=bias)
+        self.graph = BoundaryAwareGraphConv2d(dim, k=k, pool_size=pool_size, bias=bias)
+        self.spatial_refine = SpatialAttentionRefine(kernel_size=7)
+        self.out_proj = Conv(dim, dim, kernel_size=1, bias=bias)
+        self.gate = nn.Sequential(
+            nn.Conv2d(dim * 3, dim, kernel_size=1, bias=True),
+            nn.Sigmoid()
+        )
+        self.graph_scale = nn.Parameter(torch.tensor(0.05))
+        nn.init.kaiming_normal_(self.base_reduce.weight, a=1)
+        if self.base_reduce.bias is not None:
+            nn.init.constant_(self.base_reduce.bias, 0)
+        nn.init.constant_(self.gate[0].bias, -2.5)
+
+    def forward(self, x, y):
+        assert x.shape == y.shape, 'Skip fusion expects encoder and decoder features with the same shape'
+        fused = self.base_reduce(torch.cat([x, y], dim=1))
+        detail = self.detail_proj(torch.abs(x - y))
+        refined = self.graph(fused, detail) - fused
+        refined = self.spatial_refine(refined)
+        refined = self.out_proj(refined)
+        gate = self.gate(torch.cat([fused, refined, detail], dim=1))
+        return fused + self.graph_scale * gate * refined
+
+
 ## Adaptive Frequency Enhancement Block (AFEB)
 class AFEBlock(nn.Module):
     """
@@ -350,7 +604,8 @@ class AFEBlock(nn.Module):
     with Spatial Conv Module (SCM) and Selective Feature Fusion Module (SFFModule) to enhance
     feature representation by combining high and low frequency features.
     """
-    def __init__(self, dim, num_heads, bias, in_dim=3, use_hgb=False, hgb_k=30, hgb_pool_size=32):
+    def __init__(self, dim, num_heads, bias, in_dim=3, use_hgb=False, hgb_k=30, hgb_pool_size=32,
+                 use_fg_graph=True, fg_graph_k=12, fg_graph_pool_size=24):
         super(AFEBlock, self).__init__()
         self.AFSIM = AFSIModule(dim, num_heads, bias, in_dim)
         self.SCM = SCModule(dim)
@@ -360,6 +615,11 @@ class AFEBlock(nn.Module):
             self.hgb = HyperGraphConvBranch(dim, k=hgb_k, pool_size=hgb_pool_size, bias=bias)
             self.hgb_proj = nn.Conv2d(dim, dim, 1, bias=bias)
             self.hgb_scale = nn.Parameter(torch.tensor(0.1))
+        self.use_fg_graph = use_fg_graph
+        if self.use_fg_graph:
+            self.fg_graph = FrequencyGuidedGraphAttention(dim, num_heads=num_heads, k=fg_graph_k,
+                                                          pool_size=fg_graph_pool_size, bias=bias)
+            self.fg_graph_scale = nn.Parameter(torch.tensor(0.05))
         self.proj_1 = nn.Conv2d(dim, dim, 1)
         self.proj_2 = nn.Conv2d(dim, dim, 1)
         self.activation = nn.GELU()
@@ -382,6 +642,9 @@ class AFEBlock(nn.Module):
             result = shortcut + afe_branch + self.hgb_scale * hgb_branch
         else:
             result = shortcut + afe_branch
+        if self.use_fg_graph:
+            graph_branch = self.fg_graph(x, high_feature, low_feature, s_high, s_low)
+            result = result + self.fg_graph_scale * graph_branch
 
         return result
 
@@ -468,27 +731,58 @@ class Decoder(nn.Module):
                  use_hgb=False,
                  hgb_k=30,
                  hgb_pool_size=32,
+                 use_fg_graph=True,
+                 fg_graph_k=12,
+                 fg_graph_pool_size=24,
+                 use_fg_graph_highres=False,
+                 use_skip_graph=True,
+                 use_skip_graph_highres=False,
+                 skip_graph_k=12,
+                 skip_graph_pool_size=32,
                  ):
         super(Decoder, self).__init__()
         self.decoder = decoder
+        self.use_skip_graph = use_skip_graph
+        self.use_skip_graph_highres = use_skip_graph_highres
         if self.decoder:
             self.AFEB1 = AFEBlock(decode_channels * 2 ** 3, num_heads=heads[2], bias=bias,
-                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
+                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
+                                  use_fg_graph=use_fg_graph, fg_graph_k=fg_graph_k,
+                                  fg_graph_pool_size=fg_graph_pool_size)
             self.AFEB2 = AFEBlock(decode_channels * 2 ** 2, num_heads=heads[2], bias=bias,
-                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
+                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
+                                  use_fg_graph=use_fg_graph, fg_graph_k=fg_graph_k,
+                                  fg_graph_pool_size=fg_graph_pool_size)
             self.AFEB3 = AFEBlock(decode_channels * 2 ** 1, num_heads=heads[2], bias=bias,
-                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
+                                  use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
+                                  use_fg_graph=use_fg_graph and use_fg_graph_highres, fg_graph_k=fg_graph_k,
+                                  fg_graph_pool_size=fg_graph_pool_size)
 
         self.up4 = nn.Conv2d(decode_channels * 2 ** 3, decode_channels * 2 ** 2, 1)
         self.up3 = nn.Conv2d(decode_channels * 2 ** 2, decode_channels * 2 ** 1, 1)
         self.up2 = nn.Conv2d(decode_channels * 2 ** 1, decode_channels * 2 ** 0, 1)
 
-        self.reduce_level3 = nn.Conv2d(int(decode_channels * 2 ** 3), int(decode_channels * 2 ** 2),
-                                       kernel_size=1, bias=bias)
-        self.reduce_level2 = nn.Conv2d(int(decode_channels * 2 ** 2), int(decode_channels * 2 ** 1),
-                                       kernel_size=1, bias=bias)
-        self.reduce_level1 = nn.Conv2d(int(decode_channels * 2 ** 1), int(decode_channels * 2 ** 0),
-                                       kernel_size=1, bias=bias)
+        if self.use_skip_graph:
+            self.skip_fusion3 = RemoteSensingGraphSkipFusion(int(decode_channels * 2 ** 2),
+                                                             k=skip_graph_k, pool_size=skip_graph_pool_size,
+                                                             bias=bias)
+            self.skip_fusion2 = RemoteSensingGraphSkipFusion(int(decode_channels * 2 ** 1),
+                                                             k=skip_graph_k, pool_size=skip_graph_pool_size,
+                                                             bias=bias)
+            if self.use_skip_graph_highres:
+                self.skip_fusion1 = RemoteSensingGraphSkipFusion(int(decode_channels * 2 ** 0),
+                                                                 k=skip_graph_k, pool_size=skip_graph_pool_size,
+                                                                 bias=bias)
+            else:
+                self.reduce_level1 = nn.Conv2d(int(decode_channels * 2 ** 1), int(decode_channels * 2 ** 0),
+                                               kernel_size=1, bias=bias)
+        else:
+            self.reduce_level3 = nn.Conv2d(int(decode_channels * 2 ** 3), int(decode_channels * 2 ** 2),
+                                           kernel_size=1, bias=bias)
+            self.reduce_level2 = nn.Conv2d(int(decode_channels * 2 ** 2), int(decode_channels * 2 ** 1),
+                                           kernel_size=1, bias=bias)
+            self.reduce_level1 = nn.Conv2d(int(decode_channels * 2 ** 1), int(decode_channels * 2 ** 0),
+                                           kernel_size=1, bias=bias)
 
         self.TB1 = nn.Sequential(*[
             TransformerBlock(dim=int(decode_channels * 2 ** 2), num_heads=heads[2],
@@ -514,24 +808,33 @@ class Decoder(nn.Module):
         inp_dec_level4 = self.AFEB1(x, res4)
         inp_dec_level4 = self.up4(inp_dec_level4)
         inp_dec_level3 = F.interpolate(inp_dec_level4, scale_factor=2, mode='bilinear', align_corners=False)
-        inp_dec_level3 = torch.cat([inp_dec_level3, res3], 1)
-        inp_dec_level3 = self.reduce_level3(inp_dec_level3)
+        if self.use_skip_graph:
+            inp_dec_level3 = self.skip_fusion3(inp_dec_level3, res3)
+        else:
+            inp_dec_level3 = torch.cat([inp_dec_level3, res3], 1)
+            inp_dec_level3 = self.reduce_level3(inp_dec_level3)
         # TB1
         inp_dec_level3 = self.TB1(inp_dec_level3)
         # AFEB2
         out_dec_level3 = self.AFEB2(x, inp_dec_level3)
         out_dec_level3 = self.up3(out_dec_level3)
         inp_dec_level2 = F.interpolate(out_dec_level3, scale_factor=2, mode='bilinear', align_corners=False)
-        inp_dec_level2 = torch.cat([inp_dec_level2, res2], 1)
-        inp_dec_level2 = self.reduce_level2(inp_dec_level2)
+        if self.use_skip_graph:
+            inp_dec_level2 = self.skip_fusion2(inp_dec_level2, res2)
+        else:
+            inp_dec_level2 = torch.cat([inp_dec_level2, res2], 1)
+            inp_dec_level2 = self.reduce_level2(inp_dec_level2)
         # TB2
         inp_dec_level2 = self.TB2(inp_dec_level2)
         # AFEB3
         out_dec_level2 = self.AFEB3(x, inp_dec_level2)
         out_dec_level2 = self.up2(out_dec_level2)
         inp_dec_level1 = F.interpolate(out_dec_level2, scale_factor=2, mode='bilinear', align_corners=False)
-        inp_dec_level1 = torch.cat([inp_dec_level1, res1], 1)
-        inp_dec_level1 = self.reduce_level1(inp_dec_level1)
+        if self.use_skip_graph and self.use_skip_graph_highres:
+            inp_dec_level1 = self.skip_fusion1(inp_dec_level1, res1)
+        else:
+            inp_dec_level1 = torch.cat([inp_dec_level1, res1], 1)
+            inp_dec_level1 = self.reduce_level1(inp_dec_level1)
         # TB3
         out = self.TB3(inp_dec_level1)
         # out = self.fre4(x, inp_dec_level1)
@@ -560,6 +863,14 @@ class AFENet(nn.Module):
                  use_hgb=False,
                  hgb_k=30,
                  hgb_pool_size=32,
+                 use_fg_graph=True,
+                 fg_graph_k=12,
+                 fg_graph_pool_size=24,
+                 use_fg_graph_highres=False,
+                 use_skip_graph=True,
+                 use_skip_graph_highres=False,
+                 skip_graph_k=12,
+                 skip_graph_pool_size=32,
                  ):
         super().__init__()
 
@@ -572,7 +883,13 @@ class AFENet(nn.Module):
         encoder_channels = self.backbone.feature_info.channels()
 
         self.decoder = Decoder(encoder_channels, decode_channels, dropout, num_classes=num_classes,
-                               use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
+                               use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
+                               use_fg_graph=use_fg_graph, fg_graph_k=fg_graph_k,
+                               fg_graph_pool_size=fg_graph_pool_size,
+                               use_fg_graph_highres=use_fg_graph_highres,
+                               use_skip_graph=use_skip_graph, use_skip_graph_highres=use_skip_graph_highres,
+                               skip_graph_k=skip_graph_k,
+                               skip_graph_pool_size=skip_graph_pool_size)
 
     def forward(self, x):
         h, w = x.size()[-2:]

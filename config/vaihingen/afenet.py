@@ -35,7 +35,19 @@ resume_ckpt_path = None  # whether continue training with the checkpoint, defaul
 use_hgb = False
 hgb_k = 30
 hgb_pool_size = 32
-net = AFENet(num_classes=num_classes, use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size)
+use_fg_graph = True
+fg_graph_k = 12
+fg_graph_pool_size = 24
+use_fg_graph_highres = False
+use_skip_graph = True
+use_skip_graph_highres = False
+skip_graph_k = 12
+skip_graph_pool_size = 32
+net = AFENet(num_classes=num_classes, use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
+             use_fg_graph=use_fg_graph, fg_graph_k=fg_graph_k, fg_graph_pool_size=fg_graph_pool_size,
+             use_fg_graph_highres=use_fg_graph_highres, use_skip_graph=use_skip_graph,
+             use_skip_graph_highres=use_skip_graph_highres, skip_graph_k=skip_graph_k,
+             skip_graph_pool_size=skip_graph_pool_size)
 
 # define the loss
 loss = JointLoss(SoftCrossEntropyLoss(smooth_factor=0.05, ignore_index=ignore_index),
