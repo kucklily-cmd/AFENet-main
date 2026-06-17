@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytorch_lightning as pl
 import torch
+import torch.nn.functional as F
 from pytorch_lightning.callbacks import ModelCheckpoint
 from pytorch_lightning.loggers import CSVLogger
 from torch import nn
@@ -50,7 +51,17 @@ class Supervision_Train(pl.LightningModule):
         img, mask = batch['img'], batch['gt_semantic_seg']
 
         prediction = self.net(img)
+        prediction, boundary_prediction = self.unpack_prediction(prediction)
         loss = self.loss(prediction, mask)
+        if self.use_boundary_loss(boundary_prediction):
+            boundary_target, boundary_valid = self.make_boundary_target(
+                mask,
+                ignore_index=getattr(self.config, 'ignore_index', None),
+                width=getattr(self.config, 'boundary_width', 3)
+            )
+            boundary_loss = self.boundary_loss(boundary_prediction, boundary_target, boundary_valid)
+            loss = loss + self.config.boundary_loss_weight * boundary_loss
+            self.log('train_boundary_loss', boundary_loss, prog_bar=False)
 
         # 添加MOH损失
         if hasattr(self.config, 'moh_loss_weight'):
@@ -65,10 +76,7 @@ class Supervision_Train(pl.LightningModule):
                 moh_loss = sum(moh_losses)
                 loss = loss + self.config.moh_loss_weight * moh_loss
 
-        if self.config.use_aux_loss:
-            pre_mask = nn.Softmax(dim=1)(prediction[0])
-        else:
-            pre_mask = nn.Softmax(dim=1)(prediction)
+        pre_mask = nn.Softmax(dim=1)(prediction)
 
         pre_mask = pre_mask.argmax(dim=1)
         for i in range(mask.shape[0]):
@@ -105,6 +113,7 @@ class Supervision_Train(pl.LightningModule):
     def validation_step(self, batch, batch_idx):
         img, mask = batch['img'], batch['gt_semantic_seg']
         prediction = self.forward(img)
+        prediction, _ = self.unpack_prediction(prediction)
         pre_mask = nn.Softmax(dim=1)(prediction)
         pre_mask = pre_mask.argmax(dim=1)
         for i in range(mask.shape[0]):
@@ -112,6 +121,76 @@ class Supervision_Train(pl.LightningModule):
 
         loss_val = self.loss(prediction, mask)
         return {"loss_val": loss_val}
+
+    @staticmethod
+    def unpack_prediction(prediction):
+        if isinstance(prediction, (tuple, list)):
+            boundary_prediction = prediction[1] if len(prediction) > 1 else None
+            return prediction[0], boundary_prediction
+        return prediction, None
+
+    def use_boundary_loss(self, boundary_prediction):
+        return (
+            boundary_prediction is not None and
+            getattr(self.config, 'use_boundary_loss', False) and
+            getattr(self.config, 'boundary_loss_weight', 0.0) > 0
+        )
+
+    @staticmethod
+    def make_boundary_target(mask, ignore_index=None, width=3):
+        valid = torch.ones_like(mask, dtype=torch.bool)
+        if ignore_index is not None:
+            valid = mask != ignore_index
+
+        boundary = torch.zeros_like(mask, dtype=torch.bool)
+        diff_h = mask[:, 1:, :] != mask[:, :-1, :]
+        valid_h = valid[:, 1:, :] & valid[:, :-1, :]
+        diff_h = diff_h & valid_h
+        boundary[:, 1:, :] |= diff_h
+        boundary[:, :-1, :] |= diff_h
+
+        diff_w = mask[:, :, 1:] != mask[:, :, :-1]
+        valid_w = valid[:, :, 1:] & valid[:, :, :-1]
+        diff_w = diff_w & valid_w
+        boundary[:, :, 1:] |= diff_w
+        boundary[:, :, :-1] |= diff_w
+
+        boundary = boundary.float().unsqueeze(1)
+        valid = valid.float().unsqueeze(1)
+        if width > 1:
+            kernel_size = width if width % 2 == 1 else width + 1
+            padding = kernel_size // 2
+            boundary = F.max_pool2d(boundary, kernel_size=kernel_size, stride=1, padding=padding)
+        return boundary, valid
+
+    @staticmethod
+    def boundary_loss(boundary_prediction, boundary_target, boundary_valid):
+        if boundary_prediction.shape[-2:] != boundary_target.shape[-2:]:
+            boundary_prediction = F.interpolate(
+                boundary_prediction,
+                size=boundary_target.shape[-2:],
+                mode='bilinear',
+                align_corners=False
+            )
+        boundary_target = boundary_target.to(device=boundary_prediction.device, dtype=boundary_prediction.dtype)
+        boundary_valid = boundary_valid.to(device=boundary_prediction.device, dtype=boundary_prediction.dtype)
+
+        pos = (boundary_target * boundary_valid).sum()
+        neg = ((1.0 - boundary_target) * boundary_valid).sum()
+        pos_weight = (neg / pos.clamp_min(1.0)).clamp(1.0, 20.0).detach().view(1)
+        bce = F.binary_cross_entropy_with_logits(
+            boundary_prediction,
+            boundary_target,
+            pos_weight=pos_weight,
+            reduction='none'
+        )
+        bce = (bce * boundary_valid).sum() / boundary_valid.sum().clamp_min(1.0)
+
+        prob = torch.sigmoid(boundary_prediction) * boundary_valid
+        target = boundary_target * boundary_valid
+        intersection = (prob * target).sum()
+        dice = 1.0 - (2.0 * intersection + 1.0) / (prob.sum() + target.sum() + 1.0)
+        return bce + dice
 
     def on_validation_epoch_end(self):
         if 'vaihingen' in self.config.log_name:

@@ -597,6 +597,20 @@ class RemoteSensingGraphSkipFusion(nn.Module):
         return fused + self.graph_scale * gate * refined
 
 
+class BoundaryHead(nn.Module):
+    def __init__(self, in_channels, mid_channels=None):
+        super(BoundaryHead, self).__init__()
+        mid_channels = mid_channels or max(16, in_channels // 2)
+        self.head = nn.Sequential(
+            ConvBNReLU(in_channels, mid_channels, kernel_size=3),
+            nn.Dropout2d(p=0.1, inplace=True),
+            Conv(mid_channels, 1, kernel_size=1)
+        )
+
+    def forward(self, x):
+        return self.head(x)
+
+
 ## Adaptive Frequency Enhancement Block (AFEB)
 class AFEBlock(nn.Module):
     """
@@ -739,11 +753,13 @@ class Decoder(nn.Module):
                  use_skip_graph_highres=False,
                  skip_graph_k=12,
                  skip_graph_pool_size=32,
+                 use_boundary_head=False,
                  ):
         super(Decoder, self).__init__()
         self.decoder = decoder
         self.use_skip_graph = use_skip_graph
         self.use_skip_graph_highres = use_skip_graph_highres
+        self.use_boundary_head = use_boundary_head
         if self.decoder:
             self.AFEB1 = AFEBlock(decode_channels * 2 ** 3, num_heads=heads[2], bias=bias,
                                   use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
@@ -800,6 +816,8 @@ class Decoder(nn.Module):
         self.segmentation_head = nn.Sequential(ConvBNReLU(decode_channels, decode_channels),
                                                nn.Dropout2d(p=dropout, inplace=True),
                                                Conv(decode_channels, num_classes, kernel_size=1))
+        if self.use_boundary_head:
+            self.boundary_head = BoundaryHead(decode_channels)
         self.init_weight()
 
     def forward(self, x, res1, res2, res3, res4, h, w):
@@ -840,9 +858,15 @@ class Decoder(nn.Module):
         # out = self.fre4(x, inp_dec_level1)
 
         # out = self.decoder_level1(out)
+        boundary = None
+        if self.use_boundary_head:
+            boundary = self.boundary_head(out)
+            boundary = F.interpolate(boundary, size=(h, w), mode='bilinear', align_corners=False)
         out = self.segmentation_head(out)
         out = F.interpolate(out, size=(h, w), mode='bilinear', align_corners=False)
 
+        if self.use_boundary_head and self.training:
+            return out, boundary
         return out
 
     def init_weight(self):
@@ -871,6 +895,7 @@ class AFENet(nn.Module):
                  use_skip_graph_highres=False,
                  skip_graph_k=12,
                  skip_graph_pool_size=32,
+                 use_boundary_head=False,
                  ):
         super().__init__()
 
@@ -889,7 +914,8 @@ class AFENet(nn.Module):
                                use_fg_graph_highres=use_fg_graph_highres,
                                use_skip_graph=use_skip_graph, use_skip_graph_highres=use_skip_graph_highres,
                                skip_graph_k=skip_graph_k,
-                               skip_graph_pool_size=skip_graph_pool_size)
+                               skip_graph_pool_size=skip_graph_pool_size,
+                               use_boundary_head=use_boundary_head)
 
     def forward(self, x):
         h, w = x.size()[-2:]

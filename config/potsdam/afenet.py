@@ -7,7 +7,7 @@ from catalyst.contrib.nn import Lookahead
 from catalyst import utils
 
 # training hparam
-max_epoch = 100
+max_epoch = 40
 ignore_index = len(CLASSES)
 train_batch_size = 8
 val_batch_size = 8
@@ -20,7 +20,7 @@ classes = CLASSES
 
 weights_name = "AFENet-res18-e{}".format(max_epoch)
 weights_path = "model_weights/potsdam/{}".format(weights_name)
-test_weights_name = "AFENet-res18-e{}".format(max_epoch)
+test_weights_name = "last-v1".format(max_epoch)
 log_name = 'potsdam/{}'.format(weights_name)
 
 monitor = 'val_mIoU'
@@ -44,16 +44,20 @@ use_skip_graph = True
 use_skip_graph_highres = False
 skip_graph_k = 12
 skip_graph_pool_size = 32
+use_boundary_head = True
 net = AFENet(num_classes=num_classes, use_hgb=use_hgb, hgb_k=hgb_k, hgb_pool_size=hgb_pool_size,
              use_fg_graph=use_fg_graph, fg_graph_k=fg_graph_k, fg_graph_pool_size=fg_graph_pool_size,
              use_fg_graph_highres=use_fg_graph_highres, use_skip_graph=use_skip_graph,
              use_skip_graph_highres=use_skip_graph_highres, skip_graph_k=skip_graph_k,
-             skip_graph_pool_size=skip_graph_pool_size)
+             skip_graph_pool_size=skip_graph_pool_size, use_boundary_head=use_boundary_head)
 
 # define the loss
 loss = JointLoss(SoftCrossEntropyLoss(smooth_factor=0.05, ignore_index=ignore_index),
                  DiceLoss(smooth=0.05, ignore_index=ignore_index), 1.0, 1.0)
 use_aux_loss = False
+use_boundary_loss = True
+boundary_loss_weight = 0.15
+boundary_width = 3
 
 train_dataset = PotsdamDataset(data_root='data/potsdam/trainval', mode='train',
                                mosaic_ratio=0.25, transform=train_aug)
