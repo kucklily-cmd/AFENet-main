@@ -1,157 +1,181 @@
-import os
-import os.path as osp
+import ttach as tta
+import multiprocessing.pool as mpp
+import multiprocessing as mp
+import time
+from train import *
+import argparse
+from pathlib import Path
+import cv2
 import numpy as np
 import torch
-from torch.utils.data import Dataset
-import cv2
-import matplotlib.pyplot as plt
-import albumentations as albu
-from .transform import *
-import matplotlib.patches as mpatches
-from PIL import Image
-import random
+
+from torch import nn
+from torch.utils.data import DataLoader
+from tqdm import tqdm
 
 
-CLASSES = ('ImSurf', 'Building', 'LowVeg', 'Tree', 'Car', 'Clutter')
-PALETTE = [[255, 255, 255], [0, 0, 255], [0, 255, 255], [0, 255, 0], [255, 204, 0], [255, 0, 0]]
-
-ORIGIN_IMG_SIZE = (1024, 1024)
-INPUT_IMG_SIZE = (1024, 1024)
-TEST_IMG_SIZE = (1024, 1024)
-
-def get_training_transform():
-    train_transform = [
-        albu.Normalize()
-    ]
-    return albu.Compose(train_transform)
+def seed_everything(seed):
+    random.seed(seed)
+    os.environ['PYTHONHASHSEED'] = str(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = True
 
 
-def train_aug(img, mask):
-    crop_aug = Compose([RandomScale(scale_list=[0.75, 1.0, 1.25, 1.5], mode='value'),
-                        SmartCropV1(crop_size=768, max_ratio=0.75, ignore_index=len(CLASSES), nopad=False)])
-    img, mask = crop_aug(img, mask)
-    img, mask = np.array(img), np.array(mask)
-    aug = get_training_transform()(image=img.copy(), mask=mask.copy())
-    img, mask = aug['image'], aug['mask']
-    return img, mask
+def label2rgb(mask):
+    h, w = mask.shape[0], mask.shape[1]
+    mask_rgb = np.zeros(shape=(h, w, 3), dtype=np.uint8)
+    mask_convert = mask[np.newaxis, :, :]
+    mask_rgb[np.all(mask_convert == 3, axis=0)] = [0, 255, 0]
+    mask_rgb[np.all(mask_convert == 0, axis=0)] = [255, 255, 255]
+    mask_rgb[np.all(mask_convert == 1, axis=0)] = [255, 0, 0]
+    mask_rgb[np.all(mask_convert == 2, axis=0)] = [255, 255, 0]
+    mask_rgb[np.all(mask_convert == 4, axis=0)] = [0, 204, 255]
+    mask_rgb[np.all(mask_convert == 5, axis=0)] = [0, 0, 255]
+    return mask_rgb
 
 
-def get_val_transform():
-    val_transform = [
-        albu.Normalize()
-    ]
-    return albu.Compose(val_transform)
+def img_writer(inp):
+    (mask,  mask_id, rgb) = inp
+    if rgb:
+        mask_name_tif = mask_id + '.png'
+        mask_tif = label2rgb(mask)
+        cv2.imwrite(mask_name_tif, mask_tif)
+    else:
+        mask_png = mask.astype(np.uint8)
+        mask_name_png = mask_id + '.png'
+        cv2.imwrite(mask_name_png, mask_png)
 
 
-def val_aug(img, mask):
-    img, mask = np.array(img), np.array(mask)
-    aug = get_val_transform()(image=img.copy(), mask=mask.copy())
-    img, mask = aug['image'], aug['mask']
-    return img, mask
+def get_args():
+    parser = argparse.ArgumentParser()
+    arg = parser.add_argument
+    arg("-c", "--config_path", type=Path, required=True, help="Path to  config")
+    arg("-o", "--output_path", type=Path, help="Path where to save resulting masks.", required=True)
+    arg("--checkpoint_path", type=Path, default=None,
+        help="Path to checkpoint. Overrides config.weights_path/config.test_weights_name.")
+    arg("-t", "--tta", help="Test time augmentation.", default=None, choices=[None, "d4", "lr"])
+    arg("--rgb", help="whether output rgb images", action='store_true')
+    return parser.parse_args()
 
 
-class PotsdamDataset(Dataset):
-    def __init__(self, data_root='autodl-tmp/data/potsdam/test', mode='val', img_dir='images_1024', mask_dir='masks_1024',
-                 img_suffix='.tif', mask_suffix='.png', transform=val_aug, mosaic_ratio=0.0,
-                 img_size=ORIGIN_IMG_SIZE):
-        self.data_root = data_root
-        self.img_dir = img_dir
-        self.mask_dir = mask_dir
-        self.img_suffix = img_suffix
-        self.mask_suffix = mask_suffix
-        self.transform = transform
-        self.mode = mode
-        self.mosaic_ratio = mosaic_ratio
-        self.img_size = img_size
-        self.img_ids = self.get_img_ids(self.data_root, self.img_dir, self.mask_dir)
+def append_ckpt_suffix(path):
+    if str(path).endswith(".ckpt"):
+        return path
+    return Path(str(path) + ".ckpt")
 
-    def __getitem__(self, index):
-        p_ratio = random.random()
-        if p_ratio > self.mosaic_ratio or self.mode == 'val' or self.mode == 'test':
-            img, mask = self.load_img_and_mask(index)
-            if self.transform:
-                img, mask = self.transform(img, mask)
-        else:
-            img, mask = self.load_mosaic_img_and_mask(index)
-            if self.transform:
-                img, mask = self.transform(img, mask)
 
-        img = torch.from_numpy(img).permute(2, 0, 1).float()
-        mask = torch.from_numpy(mask).long()
-        img_id = self.img_ids[index]
-        results = dict(img_id=img_id, img=img, gt_semantic_seg=mask)
-        return results
+def checkpoint_candidates(path, weights_path=None):
+    path = Path(path).expanduser()
+    candidates = [path, append_ckpt_suffix(path)]
+    if weights_path is not None and not path.is_absolute():
+        weights_path = Path(weights_path).expanduser()
+        path_in_weights = weights_path / path
+        candidates.extend([path_in_weights, append_ckpt_suffix(path_in_weights)])
 
-    def __len__(self):
-        return len(self.img_ids)
+    unique_candidates = []
+    for candidate in candidates:
+        if candidate not in unique_candidates:
+            unique_candidates.append(candidate)
+    return unique_candidates
 
-    def get_img_ids(self, data_root, img_dir, mask_dir):
-        img_filename_list = os.listdir(osp.join(data_root, img_dir))
-        mask_filename_list = os.listdir(osp.join(data_root, mask_dir))
-        assert len(img_filename_list) == len(mask_filename_list)
-        img_ids = [str(id.split('.')[0]) for id in mask_filename_list]
-        return img_ids
 
-    def load_img_and_mask(self, index):
-        img_id = self.img_ids[index]
-        img_name = osp.join(self.data_root, self.img_dir, img_id + self.img_suffix)
-        mask_name = osp.join(self.data_root, self.mask_dir, img_id + self.mask_suffix)
-        img = Image.open(img_name).convert('RGB')
-        mask = Image.open(mask_name).convert('L')
-        return img, mask
+def resolve_checkpoint_path(args, config):
+    if args.checkpoint_path is not None:
+        candidates = checkpoint_candidates(args.checkpoint_path)
+    else:
+        candidates = checkpoint_candidates(config.test_weights_name, config.weights_path)
 
-    def load_mosaic_img_and_mask(self, index):
-        indexes = [index] + [random.randint(0, len(self.img_ids) - 1) for _ in range(3)]
-        img_a, mask_a = self.load_img_and_mask(indexes[0])
-        img_b, mask_b = self.load_img_and_mask(indexes[1])
-        img_c, mask_c = self.load_img_and_mask(indexes[2])
-        img_d, mask_d = self.load_img_and_mask(indexes[3])
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate, candidates
+    return candidates[-1], candidates
 
-        img_a, mask_a = np.array(img_a), np.array(mask_a)
-        img_b, mask_b = np.array(img_b), np.array(mask_b)
-        img_c, mask_c = np.array(img_c), np.array(mask_c)
-        img_d, mask_d = np.array(img_d), np.array(mask_d)
 
-        w = self.img_size[1]
-        h = self.img_size[0]
+def main():
+    args = get_args()
+    seed_everything(42)
 
-        start_x = w // 4
-        strat_y = h // 4
-        # The coordinates of the splice center
-        offset_x = random.randint(start_x, (w - start_x))
-        offset_y = random.randint(strat_y, (h - strat_y))
+    config = py2cfg(args.config_path)
+    if args.output_path.exists() and not args.output_path.is_dir():
+        raise FileExistsError(
+            "{} exists and is not a directory. Use -o/--output_path for the mask output "
+            "directory, and pass checkpoint files with --checkpoint_path.".format(args.output_path)
+        )
+    args.output_path.mkdir(exist_ok=True, parents=True)
+    checkpoint_path, checkpoint_candidates_tried = resolve_checkpoint_path(args, config)
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(
+            "Checkpoint not found. Set config.test_weights_name or pass --checkpoint_path.\n"
+            "Tried:\n{}".format(
+                "\n".join("  - {}".format(path) for path in checkpoint_candidates_tried)
+            )
+        )
+    print("Loading checkpoint: {}".format(checkpoint_path))
+    model = Supervision_Train.load_from_checkpoint(str(checkpoint_path), config=config)
+    model.cuda()
+    model.eval()
+    evaluator = Evaluator(num_class=config.num_classes)
+    evaluator.reset()
+    if args.tta == "lr":
+        transforms = tta.Compose(
+            [
+                tta.HorizontalFlip(),
+                tta.VerticalFlip()
+            ]
+        )
+        model = tta.SegmentationTTAWrapper(model, transforms)
+    elif args.tta == "d4":
+        transforms = tta.Compose(
+            [
+                tta.HorizontalFlip(),
+                tta.VerticalFlip(),
+                # tta.Rotate90(angles=[90]),
+                tta.Scale(scales=[0.75, 1.0, 1.25, 1.5], interpolation='bicubic', align_corners=False)
+            ]
+        )
+        model = tta.SegmentationTTAWrapper(model, transforms)
 
-        crop_size_a = (offset_x, offset_y)
-        crop_size_b = (w - offset_x, offset_y)
-        crop_size_c = (offset_x, h - offset_y)
-        crop_size_d = (w - offset_x, h - offset_y)
+    test_dataset = config.test_dataset
 
-        random_crop_a = albu.RandomCrop(width=crop_size_a[0], height=crop_size_a[1])
-        random_crop_b = albu.RandomCrop(width=crop_size_b[0], height=crop_size_b[1])
-        random_crop_c = albu.RandomCrop(width=crop_size_c[0], height=crop_size_c[1])
-        random_crop_d = albu.RandomCrop(width=crop_size_d[0], height=crop_size_d[1])
+    with torch.no_grad():
+        test_loader = DataLoader(
+            test_dataset,
+            batch_size=2,
+            num_workers=4,
+            pin_memory=True,
+            drop_last=False,
+        )
+        results = []
+        for input in tqdm(test_loader):
+            # raw_prediction NxCxHxW
+            raw_predictions = model(input['img'].cuda())
 
-        croped_a = random_crop_a(image=img_a.copy(), mask=mask_a.copy())
-        croped_b = random_crop_b(image=img_b.copy(), mask=mask_b.copy())
-        croped_c = random_crop_c(image=img_c.copy(), mask=mask_c.copy())
-        croped_d = random_crop_d(image=img_d.copy(), mask=mask_d.copy())
+            image_ids = input["img_id"]
+            masks_true = input['gt_semantic_seg']
 
-        img_crop_a, mask_crop_a = croped_a['image'], croped_a['mask']
-        img_crop_b, mask_crop_b = croped_b['image'], croped_b['mask']
-        img_crop_c, mask_crop_c = croped_c['image'], croped_c['mask']
-        img_crop_d, mask_crop_d = croped_d['image'], croped_d['mask']
+            raw_predictions = nn.Softmax(dim=1)(raw_predictions)
+            predictions = raw_predictions.argmax(dim=1)
 
-        top = np.concatenate((img_crop_a, img_crop_b), axis=1)
-        bottom = np.concatenate((img_crop_c, img_crop_d), axis=1)
-        img = np.concatenate((top, bottom), axis=0)
+            for i in range(raw_predictions.shape[0]):
+                mask = predictions[i].cpu().numpy()
+                evaluator.add_batch(pre_image=mask, gt_image=masks_true[i].cpu().numpy())
+                mask_name = image_ids[i]
+                results.append((mask, str(args.output_path / mask_name), args.rgb))
+    iou_per_class = evaluator.Intersection_over_Union()
+    f1_per_class = evaluator.F1()
+    OA = evaluator.OA()
+    for class_name, class_iou, class_f1 in zip(config.classes, iou_per_class, f1_per_class):
+        print('F1_{}:{}, IOU_{}:{}'.format(class_name, class_f1, class_name, class_iou))
+    print('F1:{}, mIOU:{}, OA:{}'.format(np.nanmean(f1_per_class[:-1]), np.nanmean(iou_per_class[:-1]), OA))
+    t0 = time.time()
+    mpp.Pool(processes=mp.cpu_count()).map(img_writer, results)
+    t1 = time.time()
+    img_write_time = t1 - t0
+    print('images writing spends: {} s'.format(img_write_time))
 
-        top_mask = np.concatenate((mask_crop_a, mask_crop_b), axis=1)
-        bottom_mask = np.concatenate((mask_crop_c, mask_crop_d), axis=1)
-        mask = np.concatenate((top_mask, bottom_mask), axis=0)
-        mask = np.ascontiguousarray(mask)
-        img = np.ascontiguousarray(img)
 
-        img = Image.fromarray(img)
-        mask = Image.fromarray(mask)
-
-        return img, mask
+if __name__ == "__main__":
+    main()

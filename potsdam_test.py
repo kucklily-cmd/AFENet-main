@@ -2,7 +2,7 @@ import ttach as tta
 import multiprocessing.pool as mpp
 import multiprocessing as mp
 import time
-from train_supervision import *
+from train import *
 import argparse
 from pathlib import Path
 import cv2
@@ -55,16 +55,43 @@ def get_args():
     arg("-c", "--config_path", type=Path, required=True, help="Path to  config")
     arg("-o", "--output_path", type=Path, help="Path where to save resulting masks.", required=True)
     arg("--checkpoint_path", type=Path, default=None,
-        help="Path to checkpoint. Defaults to config.weights_path/config.test_weights_name.ckpt")
+        help="Path to checkpoint. Overrides config.weights_path/config.test_weights_name.")
     arg("-t", "--tta", help="Test time augmentation.", default=None, choices=[None, "d4", "lr"])
     arg("--rgb", help="whether output rgb images", action='store_true')
     return parser.parse_args()
 
 
+def append_ckpt_suffix(path):
+    if str(path).endswith(".ckpt"):
+        return path
+    return Path(str(path) + ".ckpt")
+
+
+def checkpoint_candidates(path, weights_path=None):
+    path = Path(path).expanduser()
+    candidates = [path, append_ckpt_suffix(path)]
+    if weights_path is not None and not path.is_absolute():
+        weights_path = Path(weights_path).expanduser()
+        path_in_weights = weights_path / path
+        candidates.extend([path_in_weights, append_ckpt_suffix(path_in_weights)])
+
+    unique_candidates = []
+    for candidate in candidates:
+        if candidate not in unique_candidates:
+            unique_candidates.append(candidate)
+    return unique_candidates
+
+
 def resolve_checkpoint_path(args, config):
     if args.checkpoint_path is not None:
-        return args.checkpoint_path
-    return Path(config.weights_path) / (config.test_weights_name + '.ckpt')
+        candidates = checkpoint_candidates(args.checkpoint_path)
+    else:
+        candidates = checkpoint_candidates(config.test_weights_name, config.weights_path)
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate, candidates
+    return candidates[-1], candidates
 
 
 def main():
@@ -78,11 +105,12 @@ def main():
             "directory, and pass checkpoint files with --checkpoint_path.".format(args.output_path)
         )
     args.output_path.mkdir(exist_ok=True, parents=True)
-    checkpoint_path = resolve_checkpoint_path(args, config)
+    checkpoint_path, checkpoint_candidates_tried = resolve_checkpoint_path(args, config)
     if not checkpoint_path.exists():
         raise FileNotFoundError(
-            "Checkpoint not found: {}. Set config.test_weights_name or pass --checkpoint_path.".format(
-                checkpoint_path
+            "Checkpoint not found. Set config.test_weights_name or pass --checkpoint_path.\n"
+            "Tried:\n{}".format(
+                "\n".join("  - {}".format(path) for path in checkpoint_candidates_tried)
             )
         )
     print("Loading checkpoint: {}".format(checkpoint_path))
